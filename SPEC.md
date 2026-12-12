@@ -23,7 +23,7 @@ Two ideas do most of the work:
 | [1 — Definitions and Conventions](#section-1--definitions-and-conventions) | Notation, squares, bit order, helper methods |
 | [2 — Structure](#section-2--structure) | Chunks, chunk header, game layout, moves, scores |
 | [3 — Reference Reader](#section-3--reference-reader-informative) | A complete reader in pseudocode (informative) |
-| [4 — Conformance](#section-4--conformance) | What a reader rejects |
+| [4 — Conformance](#section-4--conformance) | What makes a file valid, and what a reader rejects |
 | [Appendices](#appendix-a--recommended-parameters) | Recommended parameters, sizes, a worked example |
 
 ---
@@ -159,18 +159,21 @@ A file written in one go typically holds a single chunk. There are more only whe
 ([2.2](#22--concatenation-of-chunks)), or when a writer changes parameters partway through.
 
 Every chunk header and every game begins on a byte boundary and occupies a whole number of bytes. A file **MUST** begin
-with a chunk header, and a file **MUST** end exactly at the end of a game or chunk header.
+with a chunk header, and a file **MUST** end exactly at the end of a game or chunk header. A reader **MUST** reject a
+file violating either.
 
 ### 2.1 — Chunk Detection
 
-Every game begins with a non-zero `u16` (`game_bytes`), and is at least 15 bytes long. Every chunk header begins with a
-zero `u64` (`magic` bytes)—a reader expecting either one distinguishes the two by inspecting the next 8 bytes:
+Every game begins with a non-zero `u16` (`game_bytes`), while every chunk header begins with a zero `u64` (`magic`
+bytes). As such, a reader expecting either one distinguishes the two by inspecting the next 2 bytes:
 
-| Next 8 bytes | Meaning |
+| Next 2 bytes | Meaning |
 |---|---|
-| Fewer than 8 remain | Error |
-| All zero | A `chunk_header` follows |
-| Anything else | A `game` follows |
+| Fewer than 2 remain | Error |
+| Both zero | A `chunk_header` follows |
+| Anything else | A `game` follows, and they are its `game_bytes` |
+
+A reader **MUST** reject a chunk header whose `magic` is not all zero.
 
 ### 2.2 — Concatenation of Chunks
 
@@ -240,8 +243,7 @@ the next. The following framing never changes, which is what makes skipping poss
 
 1. A chunk header begins with the 8 zero bytes of `magic`, followed by `version` and `header_bytes`, which is at least
    `10` ([2.3.2](#232--header_bytes)).
-2. A game begins with `game_bytes`, a non-zero `u16` holding its size in bytes ([2.4.1](#241--game_bytes)), and is at
-   least 8 bytes long.
+2. A game begins with `game_bytes`, a non-zero `u16` holding its size in bytes ([2.4.1](#241--game_bytes)).
 
 To skip a chunk, a reader jumps past its chunk header by `header_bytes`, and then hops from game to game by
 `game_bytes`—telling games and chunk headers apart as in [2.1](#21--chunk-detection)—until it reaches the next chunk
@@ -304,6 +306,11 @@ The game header (`game_header`) describes the position the game starts from, whi
 position of chess. Its fields are defined below, while the two fields of `ply_data` are defined in [2.5](#25--moves) and
 [2.6](#26--scores).
 
+> [!IMPORTANT]
+> That position—castling rooks and en passant target included—**MUST** be reachable by a sequence of legal moves from
+> the starting position of standard chess, or from one of the starting positions of Chess960. Since every later
+> position follows from it by legal moves, every position of a game is then reachable as well.
+
 `piece_types` is the only variable-width field of the game header. As such, it comes last, so that every other field
 sits at a fixed offset from the start of the game—a reader can get at any of them without decoding anything else:
 
@@ -320,7 +327,8 @@ sits at a fixed offset from the start of the game—a reader can get at any of t
 
 #### 2.4.1 — `game_bytes`
 
-The size of the whole game in bytes, counting every byte from `game_bytes` itself through `padding`.
+The size of the whole game in bytes, counting every byte from `game_bytes` itself through `padding`. It **MUST** be
+exact: the game's fields and padding end precisely at its last byte.
 
 A reader **MUST** reject a game when fewer than `game_bytes` bytes remain in the file. If it decodes the game, it
 **MUST** also reject it when the game's fields and padding don't end exactly at its last byte.
@@ -353,7 +361,7 @@ A bitboard of every occupied square, regardless of which piece is standing on it
 |---|---|
 | `0..7` | File `f` of the en passant target square |
 | `8` | No en passant target |
-| `9..15` | *Reserved*—a reader **MUST** reject them |
+| `9..15` | *Reserved*—**MUST NOT** be used, and a reader **MUST** reject them |
 
 An en passant target exists right after a pawn advances two squares, when an opposing pawn is able to capture it as if
 it had only advanced one. Three squares are involved, all of them on file `f`:
@@ -372,27 +380,22 @@ An **en passant capture** moves a pawn of the side to move—standing right next
 > `t` is D6 (square 43), `c` is D5 (square 35), and `o` is D7 (square 51). A White pawn on C5 or E5 can capture by
 > moving to D6, which removes the Black pawn on D5.
 
-The target is **valid** if and only if all of the following hold:
-
-1. `t` and `o` are both empty.
-2. `c` holds a pawn of the side not to move.
-3. At least one en passant capture is legal.
-
-A reader **MUST** reject an invalid target.
+> [!IMPORTANT]
+> `en_passant_file` **MUST** be `f` if and only if the previous move was a two-square advance of the pawn now on `c`
+> *and* at least one en passant capture is legal. Otherwise, it **MUST** be `8`. This makes the encoding of every
+> position unique, so identical positions always produce identical bytes.
 
 > [!CAUTION]
 > "Legal" here means fully legal ([2.5.4](#254--move-rules)). A pawn merely standing next to `c` is not enough: if
 > capturing would leave its own king attacked (the pawn is pinned, or removing both pawns opens up a line onto the
 > king), then that capture doesn't count.
 
-> [!IMPORTANT]
-> `en_passant_file` **MUST** be `f` if and only if the previous move was a two-square advance of the pawn now on `c`
-> *and* the target is valid. Otherwise, it **MUST** be `8`. This makes the encoding of every position unique, so
-> identical positions always produce identical bytes.
+A reader can't see the move before the game header, so getting `en_passant_file` right for the game header is on the
+writer. For every later position, the reader applies this very same rule itself ([2.5.4](#254--move-rules)).
 
-A reader can't see the move before the game header, so it only checks that the target is valid—getting the "previous
-move" part right for the game header is on the writer. For every later position, the reader applies this very same rule
-itself ([2.5.4](#254--move-rules)).
+Part of the rule is cheap to check, though. If the game header has an en passant target, a reader **MUST** reject the
+game header unless `t` and `o` are both empty, and `c` holds a pawn of the side not to move. A reader doesn't check
+whether a capture is actually legal.
 
 #### 2.4.5 — `side_to_move` and `halfmove_clk`
 
@@ -420,7 +423,7 @@ always from White's perspective, no matter which side is to move:
 | `0` | Black wins |
 | `1` | Draw |
 | `2` | White wins |
-| `3` | *Reserved*—a reader **MUST** reject it |
+| `3` | *Reserved*—**MUST NOT** be used, and a reader **MUST** reject it |
 
 #### 2.4.7 — `piece_types`
 
@@ -452,7 +455,7 @@ read_pieces(occupancy):
 | `4` | Queen |
 | `5` | King |
 | `6` | Castling Rook |
-| `7` | *Reserved* |
+| `7` | *Reserved*—**MUST NOT** be used, and a reader **MUST** reject it |
 
 A **castling rook** is a rook with which its side still has the right to castle. Other than that, it is a rook: every
 rule that applies to rooks applies to it too. A castling rook is on the **A-side** if its file is lower than that of its
@@ -466,20 +469,17 @@ A reader **MUST** reject a game header whose position contains any of the follow
 
 | Rule | Reject when |
 |---|---|
-| Reserved type | Any piece is of type `7` |
 | Kings | A side has anything other than exactly one king |
 | Pawns | A pawn is on `r = 0` or `r = 7` |
 | Castling rook placement | A castling rook is not on its side's back rank, or its king is not on that back rank |
 | Castling rook count | A side has more than one castling rook on the same side (A or H) of its king |
-| Check | The side **not** to move is in check (this includes kings standing next to each other) |
 
 > [!NOTE]
-> The rules of [2.4.4](#244--en_passant_file) depend on the pieces, which come *after* `en_passant_file`. As such, a
-> position can only be validated once the whole game header—ending with `piece_types`—is read.
+> These rules only need the pieces themselves, so they are cheap. Anything costlier—such as whether the side **not** to
+> move is in check—is assumed rather than checked, since every position is reachable ([2.4](#24--game)).
 
-Nothing else about the position is checked: any amount of material is fine, the king and castling rooks may be on any
-files, and an ordinary rook **MAY** stand further out than a castling rook on the same side. Sections [2.5](#25--moves)
-and [2.6](#26--scores) apply to all such positions as written.
+A reader doesn't check the files of the king and castling rooks. An ordinary rook **MAY** stand further out than a
+castling rook on the same side, as it can in Chess960.
 
 #### 2.4.8 — `padding`
 
@@ -543,22 +543,15 @@ carry on straight past a draw by the 50-move rule.
 
 With `n_i` being the number of moves in `L_i`:
 
-- `n_i` **MUST** be at least 1 and at most 256.
 - The field is `bit_width(n_i - 1)` bits wide, which is `ceil(log2(n_i))`.
-- The value **MUST** be less than `n_i`, and `m_i` is the move at that index of `L_i`.
+- The value is the index of `m_i` in `L_i`.
 
 ```py
 read_move(position):
     moves = canonical_legal_moves(position)
     n     = length(moves)
 
-    if n < 1 or n > 256:
-        reject()
-
     index = read_bits(bit_width(n - 1))
-
-    if index >= n:
-        reject()
 
     return moves[index]
 ```
@@ -573,20 +566,12 @@ The width grows with the number of legal moves, and forced moves cost nothing at
 > A checkmate or stalemate position has no legal moves (`n_i = 0`), so no move can ever be stored for it. Such a
 > position can only ever be the final position `P_T`.
 
-> [!IMPORTANT]
-> 256 is the largest `n_i` whose index still fits in 8 bits (`bit_width(255) = 8`). A writer **MUST NOT** encode a
-> position with more than 256 legal moves, and a reader **MUST** reject one. As such, the field never exceeds 8 bits.
-
 > [!NOTE]
-> 218 is
-> [proven](https://lichess.org/@/Tobs40/blog/there-is-no-reachable-chess-position-with-more-than-218-moves/a5xdxeqs) for
-> positions reachable in standard chess. A Chess960 position without a legal castle is covered by the same proof, while
-> one with a legal castle could—in theory—exceed it by up to two moves. As such, a real game never reaches the cap. Only
-> an unreachable position can exceed it, and the game header permits those ([2.4.7](#247--piece_types)).
-
-> [!CAUTION]
-> For the same reason, a reader can't assume that `n_i <= 256` *before* generating the moves. Its move generator has to
-> cope with more (or stop counting at 257), so that it can reject such a position safely.
+> Every position is reachable ([2.4](#24--game)), and 218 is
+> [proven](https://lichess.org/@/Tobs40/blog/there-is-no-reachable-chess-position-with-more-than-218-moves/a5xdxeqs) to
+> be the maximum number of legal moves in a position reachable in standard chess. A Chess960 position without a legal
+> castle is covered by the same proof, while one with a legal castle could—in theory—exceed it by up to two moves. As
+> such, `n_i` never exceeds 220, so the field never exceeds 8 bits and a 256-entry move list is always enough.
 
 #### 2.5.4 — Move Rules
 
@@ -701,9 +686,6 @@ read_score():
 
     score = prev + d
 
-    if score < -32768 or score > 32767:
-        reject()
-
     prev = score
     v    = (ema_old_weight * v + ema_new_weight * abs(d)) >> ema_shift
 
@@ -754,9 +736,6 @@ read_eg(k):
     while read_bit() == 0:
         z += 1
 
-        if z + k > 17:
-            reject()
-
     suffix = read_bits(z + k)
 
     return ((1 << (z + k)) | suffix) - (1 << k)
@@ -784,41 +763,40 @@ Every valid code is bounded. The largest possible `u` is `zigzag(65535) = 131070
 (since `k_cap` is a `u4`), so `u + 2^k` always stays below `2^18`. As such, `z + k` never exceeds `17`, and no valid
 code is longer than 34 bits.
 
-> [!IMPORTANT]
-> A reader **MUST** reject a code as soon as its zero count makes `z + k > 17`—rather than after scanning the whole run
-> of zeros—so that corrupt data can never cause an unbounded scan. Codes within that bound can still decode to a delta
-> that puts the score outside `i16`, and a reader **MUST** reject such a score as well.
+> [!TIP]
+> Together with the move, a whole `ply_data` entry is at most `8 + 34 = 42` bits. A reader that tops up a 64-bit bit
+> buffer to at least 42 bits before each ply never has to refill it in the middle of one.
 
 ## Section 3 — Reference Reader (Informative)
 
 This section puts the rules above together as a reference reader, using the methods defined along the way. The
-parameters used by `start_game` and `read_score` are those of the most recent chunk header. It supports version `1`
-alone, and rejects any other:
+parameters used by `start_game` and `read_score` are those of the most recent chunk header. Like every reader, it only
+performs the cheap checks of [Section 4](#section-4--conformance), and assumes the rest. It supports version `1` alone,
+and rejects any other:
 ```py
 read_file():
     chunk_header = none
 
     while not end_of_file():
-        if fewer than 8 bytes remain:
+        if fewer than 2 bytes remain:
             reject()
 
-        if the next 8 bytes are all zero:
-            chunk_header = read_chunk_header()  # validates 2.3, and rejects any version but 1
+        size = the u16 at the next 2 bytes      # 2.1
+
+        if size == 0:
+            chunk_header = read_chunk_header()  # validates 2.1 and 2.3, and rejects any version but 1
         else:
             if chunk_header == none:
                 reject()
 
-            read_game()
+            read_game(size)
 
-read_game():
-    size = the u16 at the next 2 bytes          # 2.4.1
-
+read_game(size):
     if fewer than size bytes remain:
         reject()
 
-    limit reading to the next size bytes        # reading past them rejects
-
-    position = read_game_header()               # validates 2.4.1 to 2.4.7
+    start    = the current byte offset
+    position = read_game_header()               # validates 2.4.3 to 2.4.7
 
     start_game()                                # 2.6.3
 
@@ -833,29 +811,46 @@ read_game():
     if any bit up to the next byte boundary is not zero:
         reject()
 
-    if any of the size bytes are left unread:
+    if the current byte offset != start + size:
         reject()
 ```
 
 ## Section 4 — Conformance
 
-A reader **MUST** treat each of the following as an error:
+A file is **valid** if it meets every requirement of this document. The main ones are:
+
+| # | Requirement | See |
+|:-:|---|:-:|
+| 1 | The file begins with a chunk header, and ends exactly at the end of a chunk header or game | [2](#section-2--structure) |
+| 2 | Every chunk header has an all-zero `magic` and a `header_bytes` of at least `10`, and every version-`1` chunk header has a `header_bytes` of `14` and `w_o + w_n = 2^s` | [2.3](#23--chunk-header-14-bytes) |
+| 3 | Every `game_bytes` is the exact size of its game | [2.4.1](#241--game_bytes) |
+| 4 | Every position is reachable in standard chess or Chess960 | [2.4](#24--game) |
+| 5 | Every `en_passant_file` follows the en passant rule | [2.4.4](#244--en_passant_file) |
+| 6 | No reserved value is used: `en_passant_file` `9..15`, `result` `3`, or piece type `7` | [2.4](#24--game) |
+| 7 | All padding is zero | [2.4.8](#248--padding) |
+
+A writer **MUST** produce only valid files.
+
+A reader is meant to be as fast as possible. As such, it only checks what is cheap: at most a few operations per chunk
+or per game, and never anything per ply. A reader **MUST** treat each of the following as an error:
 
 | # | Error | See |
 |:-:|---|:-:|
 | 1 | A file not beginning with a chunk header, or ending in the middle of a chunk header or game | [2](#section-2--structure) |
-| 2 | A version-`1` chunk header whose `header_bytes` is not `14`, or where `w_o + w_n` does not equal `2^s` | [2.3](#23--chunk-header-14-bytes) |
+| 2 | A chunk header whose `magic` is not all zero, or a version-`1` chunk header whose `header_bytes` is not `14` or where `w_o + w_n` does not equal `2^s` | [2.3](#23--chunk-header-14-bytes) |
 | 3 | A game that doesn't fit in the file, or doesn't end exactly at `game_bytes` | [2.4.1](#241--game_bytes) |
-| 4 | A game header violating any rule of 2.4.3 to 2.4.7 | [2.4](#24--game) |
-| 5 | A ply with no legal moves or more than 256 of them, or whose `move_index_in_list` is not less than `n_i` | [2.5.3](#253--move_index_in_list) |
-| 6 | A score code whose zero count makes `z + k > 17`, or a decoded score outside `i16` | [2.6.4](#264--exp-golomb-code-egk) |
-| 7 | Non-zero padding | [2.4.8](#248--padding) |
+| 4 | A reserved value: `en_passant_file` `9..15`, `result` `3`, or piece type `7` | [2.4](#24--game) |
+| 5 | A game header with `p < 2` or `p > 32` | [2.4.3](#243--occupancy) |
+| 6 | A game header whose en passant target has `t` or `o` occupied, or no pawn of the side not to move on `c` | [2.4.4](#244--en_passant_file) |
+| 7 | A game header violating any rule of 2.4.7 | [2.4.7](#247--piece_types) |
+| 8 | Non-zero padding | [2.4.8](#248--padding) |
 
 A reader that skips a game by `game_bytes` only checks that the game fits in the file. The rest of row 3, and rows 4 to
-7, apply to every game it decodes.
+8, apply to every game it decodes.
 
-A writer **MUST** produce only data that a conforming reader accepts, and **MUST** follow the en passant rule of
-[2.4.4](#244--en_passant_file).
+Everything else is assumed rather than checked, such as that every position is reachable, and that every move index
+and score is in range. On a file that is invalid in any other way, a reader's behavior is undefined—and so is what it
+does with a chunk whose `version` it doesn't support ([2.3.1](#231--version)).
 
 ## Appendix A — Recommended Parameters
 
