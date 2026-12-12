@@ -24,7 +24,7 @@ Two ideas do most of the work:
 | [2 — Structure](#section-2--structure) | Chunks, chunk header, game layout, moves, scores |
 | [3 — Reference Reader](#section-3--reference-reader-informative) | A complete reader in pseudocode (informative) |
 | [4 — Conformance](#section-4--conformance) | What makes a file valid, and what a reader rejects |
-| [Appendices](#appendix-a--recommended-parameters) | Recommended parameters, sizes, a worked example |
+| [Appendices](#appendix-a--recommended-parameters) | Recommended parameters, sizes, a worked example, verification (informative) |
 
 ---
 
@@ -927,3 +927,138 @@ position scored `12`, and the game ends in a draw. It is 17 bytes:
 | `padding` | 7 | `0` |
 
 That's 129 bits of data, padded up to 136 bits (17 bytes).
+
+## Appendix D — Verification (Informative)
+
+This appendix describes the **integrity verifier**, a separate tool that checks a file far more thoroughly than a reader
+does. A reader only performs the cheap checks of [Section 4](#section-4--conformance), so that it can be as fast as
+possible. The verifier performs those too, along with everything else it can check cheaply. It is meant to run once on
+a file, before readers consume it.
+
+The checks come in two tiers:
+
+- **Integrity** ([D.1](#d1--integrity)) checks that the encoding itself is intact. These checks are exact.
+- **Plausibility** ([D.2](#d2--plausibility)) checks necessary conditions for every position of a game to be reachable.
+  These checks are cheap, but not sufficient.
+
+A valid file never fails either tier, though a file that passes both can still be invalid. Of the requirements in the
+validity table of [Section 4](#section-4--conformance), D.1 decides 1, 2, 3, 6, and 7 exactly, while 4 and 5 can only
+be checked in part, which is what D.2 does.
+
+### D.1 — Integrity
+
+Each check follows from a rule of [Section 2](#section-2--structure). The verifier decodes games much like the reference
+reader ([Section 3](#section-3--reference-reader-informative)), except that it checks every value as soon as it knows
+it, and never reads past the end of a game. Its checks are:
+
+| # | Check | See |
+|:-:|---|:-:|
+| 1 | The file begins with a chunk header | [2](#section-2--structure) |
+| 2 | At least 2 bytes remain wherever a chunk header or game begins | [2.1](#21--chunk-detection) |
+| 3 | A chunk header fits in the file, as given by a `header_bytes` of at least `10`, and all 8 bytes of its `magic` are zero | [2.3](#23--chunk-header-14-bytes) |
+| 4 | A game fits in the file, as given by `game_bytes` | [2.4.1](#241--game_bytes) |
+| 5 | `version` is one the verifier supports | [2.3.1](#231--version) |
+| 6 | `header_bytes` is `14`, and `w_o + w_n = 2^s` | [2.3](#23--chunk-header-14-bytes) |
+| 7 | `p` is in `[2, 32]` | [2.4.3](#243--occupancy) |
+| 8 | No reserved value is used: `en_passant_file` `9..15`, `result` `3`, or piece type `7` | [2.4](#24--game) |
+| 9 | Every position but `P_T` has at least one legal move | [2.5.3](#253--move_index_in_list) |
+| 10 | `move_index_in_list` is less than `n_i` | [2.5.3](#253--move_index_in_list) |
+| 11 | Every Exp-Golomb code has `z + k <= 17` | [2.6.4](#264--exp-golomb-code-egk) |
+| 12 | Every score fits in an `i16` | [2.6.1](#261--semantics) |
+| 13 | All padding bits are zero | [2.4.8](#248--padding) |
+| 14 | The game's fields and padding end exactly at its last byte | [2.4.1](#241--game_bytes) |
+
+A reader performs rows 1 to 4 too, row 6 on every version-`1` chunk header, and rows 7, 8, 13, and 14 on every game it
+decodes. It never performs rows 9 to 12, as they need the plies, and row 5 is up to the reader
+([2.3.1](#231--version)).
+
+What the verifier does with a chunk whose `version` it doesn't support is up to it, as it is for a reader
+([2.3.1](#231--version)). Here, it reports the chunk as unverified (not invalid), and skips it by `header_bytes` and
+`game_bytes`, checking rows 1 to 4 along the way.
+
+Rows 7 and 9 guard the width of the field that follows them: `piece_types` is `4 * p` bits wide, and
+`move_index_in_list` is `bit_width(n_i - 1)` bits wide, which `n_i = 0` leaves undefined.
+
+Row 11 bounds the scan for the `one` bit. A valid code has at most `17 - k` zeros before it
+([2.6.4](#264--exp-golomb-code-egk)). As such, the verifier stops as soon as the zero count makes `z + k` exceed `17`,
+so damaged data can't cause an unbounded scan. Codes within that bound can still decode to a delta that puts the score
+outside `i16`, which is what row 12 catches.
+
+### D.2 — Plausibility
+
+Each of the following is a necessary condition of reachability ([2.4](#24--game)), and accepts Chess960 setups as well
+as standard ones:
+
+| # | Check | See |
+|:-:|---|:-:|
+| 1 | Each side has exactly one king | [2.4.7](#247--piece_types) |
+| 2 | No pawn stands on `r = 0` or `r = 7` | [2.4.7](#247--piece_types) |
+| 3 | Each castling rook and its king stand on their side's back rank | [2.4.7](#247--piece_types) |
+| 4 | A side has at most one castling rook on each side (A and H) of its king | [2.4.7](#247--piece_types) |
+| 5 | The side not to move is not in check | [2.4.7](#247--piece_types) |
+| 6 | An en passant target has `t` and `o` empty, and a pawn of the side not to move on `c` | [2.4.4](#244--en_passant_file) |
+| 7 | An en passant target has at least one legal en passant capture | [2.4.4](#244--en_passant_file) |
+| 8 | A king with a castling rook stands on a file in `1..6` | [2.4](#24--game) |
+| 9 | Kings with a castling rook share a file, and so do opposite-color castling rooks on the same side | [2.4](#24--game) |
+| 10 | A side's promotions, as implied by its pieces, don't exceed its missing pawns | [2.4](#24--game) |
+| 11 | `n_i <= 220` in every position from `P_0` to `P_T` | [2.5.3](#253--move_index_in_list) |
+
+On every game it decodes, a reader rejects a game header violating rows 1 to 4 or 6. It assumes the rest.
+
+> [!IMPORTANT]
+> Move generation assumes that rows 1 to 6 hold. As such, the verifier checks them on `P_0` before it generates any move
+> list. Row 7 needs the move list of `P_0` itself, even when `ply_count` is `0`.
+
+Rows 8 to 10 follow from the starting positions of standard chess and Chess960. In both, a side starts with 8 pawns,
+2 knights, 2 rooks, 1 queen, 1 king, and 2 bishops on squares of opposite colors, with the king between its rooks.
+Black's setup mirrors White's. A castling rook and its king have never moved, since moving either ends the right to
+castle ([2.5.4](#254--move-rules)). As such, a king with a castling rook stands on a file in `1..6`, and row 9 follows
+from the mirrored setup. For example, White's king on E1 and Black's king on D8 can't both have a castling rook. Other
+than that, the king and castling rooks may stand on any files, and an ordinary rook may stand further out than a
+castling rook on its side.
+
+For row 10, whatever a side has beyond its starting pieces is a promoted pawn, and each promotion used up one of its 8
+pawns. With `pawns`, `N`, `R`, and `Q` being the numbers of pawns, knights, rooks (castling rooks included), and queens
+of a side, and `B_e` and `B_o` those of its bishops on squares whose `r + f` is even and odd, the row is:
+```
+max(0, N - 2) + max(0, B_e - 1) + max(0, B_o - 1) + max(0, R - 2) + max(0, Q - 1) <= 8 - pawns
+```
+
+Bishops are counted per square color since a bishop never changes it: two bishops on one color imply a promotion, even
+if the side has no more than 2 bishops in total.
+
+Row 11 uses the Chess960 bound of [2.5.3](#253--move_index_in_list), since the format doesn't record whether a game is
+standard chess or Chess960. The positions the verifier checks may be unreachable, so its move generator can't assume
+that 256 entries suffice, as 2.5.3 does for valid files. Instead, generation stops at the 221st move, which already
+fails row 11.
+
+A legal move preserves rows 1 to 5 and 8 to 10: no king is ever captured, a pawn reaching the last rank is promoted, the
+mover's king is never left attacked, and a castling rook stops being one the moment it or its king moves. A promotion
+trades a pawn for a piece, which row 10 already counts. As such, the verifier checks these rows on `P_0` only. For every
+later position, rows 6 and 7 hold by construction: [2.5.4](#254--move-rules) sets `en_passant_file` only after a
+two-square advance that leaves a legal en passant capture, so `t` and `o` are empty and `c` holds the pawn that just
+advanced. Row 11 depends on the move list, so it is checked in every position.
+
+> [!CAUTION]
+> Passing these checks doesn't prove that a position is reachable—that takes retrograde analysis, which is far too
+> expensive for a whole dataset. For example, a position with all 32 pieces and two White pawns on the same file passes,
+> even though a pawn can only change files by capturing.
+
+### D.3 — Scope and Reporting
+
+Some things look checkable, yet [Section 2](#section-2--structure) requires none of them. As such, the verifier leaves
+the following alone:
+
+- `halfmove_clk` isn't compared to `en_passant_file` or `result`, as no consistency between them is required
+  ([2.4.5](#245--side_to_move-and-halfmove_clk)).
+- `result` isn't compared to `P_T`, as it records how the played game ended, and every game of a split game carries it
+  ([2.4.6](#246--result), [2.4.9](#249--independence-and-splitting)).
+- A game isn't required to start where the previous one stopped, as nothing links consecutive games together
+  ([2.4.9](#249--independence-and-splitting)).
+- A game can carry on past a draw by repetition, the 50-move rule, or insufficient material, so none of them is looked
+  for ([2.5.2](#252--canonical-move-list)).
+- A score isn't compared to its position, as every `i16` value is permitted ([2.6.1](#261--semantics)).
+
+A failure is reported with the check that failed (such as D.1, row 7), the byte offset of the chunk header or game it
+occurs in, and the ply index `i` for a check on a ply. The verifier stops at the first failure: a damaged game can have
+a damaged `game_bytes` too, and the next game then can't be found.
